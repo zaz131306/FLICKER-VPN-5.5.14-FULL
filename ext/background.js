@@ -1547,54 +1547,6 @@ function endpointDead() {
   return null;
 }
 
-/**
- * endpointDead — FIX(5.5.14): держать прокси НЕ НА ЧЕМ.
- *
- * Удержание (HOLD) имеет смысл, пока SOCKS-слушатель вот-вот вернётся. Если
- * выбран локальный транспорт (direct — слушателя нет в принципе), если native
- * host не на связи, или если последний diagnose прямо сказал «не слушаю»
- * (свежий, не старше 60 c), то удержание оставляет браузер на МЁРТВОМ порту:
- * ни VPN, ни интернета, и панель при этом показывает «connected / прокси
- * активен». В отчёте пользователя ровно так прошли 22:00:10 → 22:06:06.
- *
- * @returns {string|null} причина, либо null если конец живой
- */
-function endpointDead() {
-  if (STATE.tunnelKind !== "dpi" && STATE.currentServer?.protocol === "direct") {
-    return "локальный транспорт direct: SOCKS-слушателя нет";
-  }
-  if (STATE.nativeOnline === false) return "native host не на связи";
-  if (STATE.lastSocksListening === false && isStamp(STATE.lastDiagnoseAt) &&
-      (Date.now() - STATE.lastDiagnoseAt) <= 60_000) {
-    return "хост сообщил, что SOCKS не слушает";
-  }
-  return null;
-}
-
-/**
- * endpointDead — FIX(5.5.14): держать прокси НЕ НА ЧЕМ.
- *
- * Удержание (HOLD) имеет смысл, пока SOCKS-слушатель вот-вот вернётся. Если
- * выбран локальный транспорт (direct — слушателя нет в принципе), если native
- * host не на связи, или если последний diagnose прямо сказал «не слушаю»
- * (свежий, не старше 60 c), то удержание оставляет браузер на МЁРТВОМ порту:
- * ни VPN, ни интернета, и панель при этом показывает «connected / прокси
- * активен». В отчёте пользователя ровно так прошли 22:00:10 → 22:06:06.
- *
- * @returns {string|null} причина, либо null если конец живой
- */
-function endpointDead() {
-  if (STATE.tunnelKind !== "dpi" && STATE.currentServer?.protocol === "direct") {
-    return "локальный транспорт direct: SOCKS-слушателя нет";
-  }
-  if (STATE.nativeOnline === false) return "native host не на связи";
-  if (STATE.lastSocksListening === false && isStamp(STATE.lastDiagnoseAt) &&
-      (Date.now() - STATE.lastDiagnoseAt) <= 60_000) {
-    return "хост сообщил, что SOCKS не слушает";
-  }
-  return null;
-}
-
 /** Сколько ещё держим прокси (для UI), мс; null — не держим. */
 function holdRemainingMs(now = Date.now()) {
   if (!isStamp(STATE.holdSince)) return null;
@@ -1653,80 +1605,6 @@ function sessionBytes() {
  *
  * @returns {{dead:boolean, streak:number, durMs:number, noTraffic:boolean}}
  */
-/**
- * declareSoftDead — FIX(5.5.14): общий вердикт «нода не пропускает трафик».
- *
- * Вынесен из обработчика diagnose, потому что подтверждений теперь два и они
- * приходят из разных мест:
- *   1. прежнее мягкое правило (3 отказа dial подряд + 45 c + нулевой трафик) —
- *      на практике не срабатывало никогда: серия обнуляется при каждой смене
- *      ноды, а «нулевого трафика» не бывает, потому что контрольные запросы
- *      расширения сами идут через туннель (в отчёте: «Передано ↑0.00 ↓0.00 MB»,
- *      но «трафик есть»);
- *   2. НОВОЕ: dial хоста отклонён И наш собственный контрольный запрос через
- *      SOCKS не прошёл — два независимых подтверждения, ждать 45 c незачем.
- *
- * @param {string} reason человекочитаемая причина
- * @returns {boolean} true, если вердикт вынесен (cooldown учтён внутри)
- */
-function declareSoftDead(reason) {
-  const now = Date.now();
-  if (STATE.softDeadActAt != null && now - STATE.softDeadActAt <= SOFT_DEAD_COOLDOWN_MS) return false;
-  STATE.softDeadActAt = now;
-  console.warn("[flicker] soft liveness: " + reason);
-  dbgNative({ command: "dbg", text: "soft liveness: DEAD " + reason });
-  journal("soft-dead", reason);
-  broadcastUI({
-    type: "error",
-    message: "⚠ " + reason + ". Считаю ноду мёртвой и ухожу на другую — прокси остаётся на туннеле, если он есть."
-  });
-  softLivenessReset();
-  // две отметки обрыва (эта + внутри recoverFromDeadTunnel) дают
-  // DEATHS_BEFORE_ROTATE, поэтому лестница сразу ротирует ноду,
-  // а не пробует ту же самую снова
-  const deadId = STATE.currentServer?.id || null;
-  if (deadId) noteTunnelDeath(deadId, reason, transportFingerprint(STATE.currentServer));
-  recoverFromDeadTunnel(reason).catch((e) => console.error("[flicker] soft-dead recover:", e));
-  return true;
-}
-
-/**
- * declareSoftDead — FIX(5.5.14): общий вердикт «нода не пропускает трафик».
- *
- * Вынесен из обработчика diagnose, потому что подтверждений теперь два и они
- * приходят из разных мест:
- *   1. прежнее мягкое правило (3 отказа dial подряд + 45 c + нулевой трафик) —
- *      на практике не срабатывало никогда: серия обнуляется при каждой смене
- *      ноды, а «нулевого трафика» не бывает, потому что контрольные запросы
- *      расширения сами идут через туннель (в отчёте: «Передано ↑0.00 ↓0.00 MB»,
- *      но «трафик есть»);
- *   2. НОВОЕ: dial хоста отклонён И наш собственный контрольный запрос через
- *      SOCKS не прошёл — два независимых подтверждения, ждать 45 c незачем.
- *
- * @param {string} reason человекочитаемая причина
- * @returns {boolean} true, если вердикт вынесен (cooldown учтён внутри)
- */
-function declareSoftDead(reason) {
-  const now = Date.now();
-  if (STATE.softDeadActAt != null && now - STATE.softDeadActAt <= SOFT_DEAD_COOLDOWN_MS) return false;
-  STATE.softDeadActAt = now;
-  console.warn("[flicker] soft liveness: " + reason);
-  dbgNative({ command: "dbg", text: "soft liveness: DEAD " + reason });
-  journal("soft-dead", reason);
-  broadcastUI({
-    type: "error",
-    message: "⚠ " + reason + ". Считаю ноду мёртвой и ухожу на другую — прокси остаётся на туннеле, если он есть."
-  });
-  softLivenessReset();
-  // две отметки обрыва (эта + внутри recoverFromDeadTunnel) дают
-  // DEATHS_BEFORE_ROTATE, поэтому лестница сразу ротирует ноду,
-  // а не пробует ту же самую снова
-  const deadId = STATE.currentServer?.id || null;
-  if (deadId) noteTunnelDeath(deadId, reason, transportFingerprint(STATE.currentServer));
-  recoverFromDeadTunnel(reason).catch((e) => console.error("[flicker] soft-dead recover:", e));
-  return true;
-}
-
 /**
  * declareSoftDead — FIX(5.5.14): общий вердикт «нода не пропускает трафик».
  *

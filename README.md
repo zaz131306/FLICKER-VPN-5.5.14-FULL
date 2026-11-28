@@ -9,4 +9,4 @@
 Для запуска полного набора тестов (111 юнит-тестов + 21 регрессионный сценарный тест) выполните:
 
 ```bash
-node --test tests/ && node --test regression/src/flicker-vpn/tests/js/
+node --test "tests/**/*.test.mjs" && node --test "regression/src/flicker-vpn/tests/js/*.test.mjs"

@@ -61,5 +61,5 @@ console.log(`  файлов  : ${files.length}`);
 if (ID && ID !== "flicker-vpn@local.dev") {
   console.log(`\n  ВНИМАНИЕ: добавь этот id в allowed_extensions манифеста native-хоста:`);
   console.log(`    %LOCALAPPDATA%\\flicker-vpn\\com.flicker.vpn.json`);
-  console.log(`    готовый файл: sign/native-host-manifest.json (поправь id и путь к exe)`);
+  console.log(`    готовый файл: sign/native-host-manifest.json (путь к exe там относительный — править не надо, добавь только свой id; подробнее см. docs/NATIVE-HOST-MANIFEST.md)`);
 }

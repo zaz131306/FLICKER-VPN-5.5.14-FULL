@@ -111,6 +111,8 @@ const STATE = {
   splitTunneling: false,
   excludedDomains: [],
   socksPort: 1080,
+  portConfirmed: false,       // 5.5.15: порт подтверждён ack/diagnose — не вооружаем раньше
+  pendingPortTimer: null,     // R2: one-shot перевооружение по истечении грации порта
   autoSelectEnabled: false,
   hideDead: true,          // скрывать недоступные серверы в UI
   autoRefresh: true,       // авто-обновление пингов по расписанию
@@ -202,6 +204,7 @@ const STATE = {
   softDeadStreak: 0,          // сколько diagnose подряд вернули tunnelAlive=false
   softDeadSince: null,        // с какого момента эта серия идёт
   softDeadActAt: null,        // когда последний раз выносили вердикт (кулдаун)
+  softDeadLastId: null,       // нода последнего вердикта: кулдаун — персональный (R2)
   // FIX(5.5.11): последняя НАСТОЯЩАЯ VPN-нода (не direct/dpi). Нужна, чтобы
   // после сессии на служебной «Диагностике» старт шёл на рабочий сервер, а не
   // в автоподбор по списку, где 27 живых из 600.
@@ -449,6 +452,15 @@ function onNativeMessage(msg) {
         broadcastUI({ type: "nativeStatus", online: true, verified: true, oldHost: true, info: STATE.nativeInfo });
         break;
       }
+      // 5.5.15: явная сверка версий хоста и расширения (план из проблем).
+      // При несовпадении — предупреждение, но работа продолжается (хост 5.5.4
+      // совместим по протоколу с 5.5.15). Полный гейт только для major < 5.
+      if (hv && hv !== VERSION) {
+        const mismatch = `Версии не совпадают: хост ${hv}, расширение ${VERSION}. Рекомендуется переустановить полный пакет 5.5.15.`;
+        journal("version-mismatch", mismatch);
+        console.warn("[flicker] " + mismatch);
+        broadcastUI({ type: "error", message: mismatch });
+      }
       // сообщаем хосту собственный URL — используется диагностикой и live-тестами
       sendToNative({
         command: "announce",
@@ -695,6 +707,23 @@ function onNativeMessage(msg) {
       if (d && typeof d.socksListening === "boolean") {
         STATE.lastSocksListening = d.socksListening;
         STATE.lastDiagnoseAt = Date.now();
+        // 5.5.15.1: хост 5.5.4 часто отдаёт socksListening=true без listenAddr.
+        // Без этого portConfirmed остаётся false → вечный pending-port и proxy=none.
+        if (d.socksListening === true) {
+          const lp = parseListenPort(d.listenAddr) || STATE.socksPort || 1080;
+          const was = STATE.portConfirmed;
+          STATE.portConfirmed = true;
+          if (lp && lp !== STATE.socksPort) {
+            reconcileSocksPort(lp, "diagnose-socksListening")
+              .catch((e) => console.warn("[flicker] reconcile socksListening:", e?.message || e));
+          } else {
+            STATE.socksPort = lp;
+          }
+          // если раньше сидели в pending-port — сразу перевооружаем
+          if (!was && STATE.status === "connected" && !STATE.proxyArmed) {
+            applyProxyMode();
+          }
+        }
       }
       const baseOk = !!(d && (d.socksListening === true || d.tunnelActive === true));
       const ok = STATE.strictLiveness ? (baseOk && d.tunnelAlive !== false) : baseOk;
@@ -708,7 +737,8 @@ function onNativeMessage(msg) {
       if (baseOk && d && d.tunnelAlive === false && !STATE.strictLiveness) {
         const v = softLivenessNote();
         const now = Date.now();
-        const cooled = STATE.softDeadActAt == null || now - STATE.softDeadActAt > SOFT_DEAD_COOLDOWN_MS;
+        const cooled = STATE.softDeadActAt == null || now - STATE.softDeadActAt > SOFT_DEAD_COOLDOWN_MS ||
+          STATE.softDeadLastId !== STATE.currentServer?.id;   // R2: кулдаун персональный, см. declareSoftDead
         // FIX(5.5.14): второй независимый арбитр. Отдельный блок, а не звено
         // цепочки ниже: предупреждение в UI («dial не прошёл, но SOCKS слушает»)
         // должно остаться в любом случае.
@@ -1017,11 +1047,17 @@ async function reconcileSocksPort(port, via) {
   if (!p) return false;
   const wrongArmed = !!STATE.proxyArmed && STATE.armedPort != null &&
     Number(STATE.armedPort) !== p;
+  // FIX(5.5.15 R2, worker C): порт ПОДТВЕРЖДЁН хостом, даже если значение не
+  // изменилось. Раньше ранний возврат здесь не ставил portConfirmed — и
+  // applyProxyModeNow ждал 8 c грации pending-port ровно в самом обычном
+  // случае (ack.listen = 1080 = текущий порт), хотя хост уже всё подтвердил.
+  STATE.portConfirmed = true;   // 5.5.15: хост назвал listen — порт подтверждён
   if (p === STATE.socksPort && !wrongArmed) return false;
 
   const oldSock = STATE.socksPort;
   const oldArmed = STATE.armedPort;
   STATE.socksPort = p;
+  STATE.portConfirmed = true;   // 5.5.15
   STATE.verifyFails = 0;
   broadcastUI({ type: "socksPort", port: p });
   const note = `хост слушает ${p}` +
@@ -1238,6 +1274,43 @@ async function applyProxyModeNow() {
 
       const rs = STATE.ruleset;
 
+      // 5.5.15.1: ждём подтверждения порта только ограниченное время после старта.
+      // Хост 5.5.4 часто не присылает listenAddr в ack/diagnose, только
+      // "SOCKS5 слушает" в своём логе и socksListening=true. Вечный pending-port
+      // оставлял браузер на proxy=none. После короткой грации вооружаем на
+      // текущий STATE.socksPort (по умолчанию 1080 / autoPort).
+      if (!STATE.portConfirmed && !isLocalTransport(STATE.currentServer)) {
+        const graceLeft = isStamp(STATE.lastStartAt)
+          ? Math.max(0, PORT_CONFIRM_GRACE_MS - (Date.now() - STATE.lastStartAt))
+          : 0;
+        if (graceLeft > 0) {
+          STATE.proxyMode = "pending-port";
+          // троттлим спам в лог
+          if (!STATE._lastPendingPortLog || Date.now() - STATE._lastPendingPortLog > 2000) {
+            STATE._lastPendingPortLog = Date.now();
+            dbgNative({ command: "dbg", text: `proxy=pending-port (жду listen от хоста, ещё ${Math.ceil(graceLeft/1000)} c)` });
+          }
+          if (!STATE.verifyTimer) scheduleVerify();
+          // FIX(5.5.15 R2, worker C): раньше отсюда был только return — и
+          // перевооружение после грации зависело от того, что кто-то ещё
+          // вызовет applyProxyMode (stats от хоста / следующий diagnose).
+          // Если хост молчит и stats не идут, прокси оставался в
+          // pending-port навсегда при уже подтверждённом туннеле. Теперь
+          // one-shot таймер сам перевооружает по истечении грации.
+          clearTimeout(STATE.pendingPortTimer);
+          STATE.pendingPortTimer = setTimeout(() => {
+            STATE.pendingPortTimer = null;
+            applyProxyMode();
+          }, graceLeft);
+          return;
+        }
+        // грация истекла — считаем порт подтверждённым текущим значением
+        clearTimeout(STATE.pendingPortTimer);
+        STATE.pendingPortTimer = null;
+        STATE.portConfirmed = true;
+        dbgNative({ command: "dbg", text: `proxy: порт не пришёл от хоста за ${Math.round(PORT_CONFIRM_GRACE_MS / 1000)} c — вооружаю на ${activeProxyPort()}` });
+      }
+
       // Основной путь — ДЕКЛАРАТИВНЫЙ: proxyType "manual" + passthrough.
       // Решение принимает сетевой стек браузера, а не наш JS, поэтому оно
       // работает даже когда MV3 event page выгружен. Это важно: proxy.onRequest
@@ -1415,6 +1488,14 @@ const SOFT_DEAD_COOLDOWN_MS = 60_000;
 // через 25 c [verify-ok]). В этом окне tunnelVerified=false — норма, а не обрыв,
 // поэтому прокси не трогаем и просто ждём diagnose.
 const START_GRACE_MS = 10_000;
+// FIX(5.5.15 R2, worker C): грация pending-port. Хост 5.5.4 часто не присылает
+// listenAddr, и applyProxyModeNow ждёт его после подтверждения туннеля. 8 c
+// было взято с запасом; по факту к этому моменту ack уже пришёл (статус
+// connected приходит после ack), а единственный будущий источник listen —
+// diagnose, который scheduleVerify опрашивает каждые 3 c. 3 c покрывают один
+// цикл опроса; дольше ждать нечего — вооружаем на текущем STATE.socksPort
+// (его же мы сами послали хосту в cfg.listen).
+const PORT_CONFIRM_GRACE_MS = 3_000;
 // FIX(5.5.13): сколько ждём ответ хоста на наш stop при смене ноды. В дампе
 // пользователя этот ответ приходил в том же тике (доли секунды), но порядок
 // сообщений не гарантирован: ответ мог прийти и ПОСЛЕ «connected» новой ноды.
@@ -1623,8 +1704,18 @@ function sessionBytes() {
  */
 function declareSoftDead(reason) {
   const now = Date.now();
-  if (STATE.softDeadActAt != null && now - STATE.softDeadActAt <= SOFT_DEAD_COOLDOWN_MS) return false;
+  // FIX(5.5.15 R2, worker C): кулдаун 60 c — персональный, а не общий. Раньше
+  // один вердикт запрещал ЛЮБОЙ следующий на 60 c: в списке из одних мёртвых
+  // нод вторая нода не могла получить быстрый вердикт, и каждая следующая
+  // висела ~60 c + проба, пока не срабатывал медленный путь (verify-бюджет
+  // 45 c / watchdog 25 c × 3). Повторный вердикт по ТОЙ ЖЕ ноде по-прежнему
+  // подавляется 60 c (защита от шторма устаревших проб), а другая нода —
+  // сразу: её смерть — новый факт, а не повтор старого.
+  const deadIdEarly = STATE.currentServer?.id || null;
+  if (STATE.softDeadActAt != null && now - STATE.softDeadActAt <= SOFT_DEAD_COOLDOWN_MS &&
+      STATE.softDeadLastId != null && STATE.softDeadLastId === deadIdEarly) return false;
   STATE.softDeadActAt = now;
+  STATE.softDeadLastId = deadIdEarly;
   console.warn("[flicker] soft liveness: " + reason);
   dbgNative({ command: "dbg", text: "soft liveness: DEAD " + reason });
   journal("soft-dead", reason);
@@ -2166,11 +2257,11 @@ async function probeThroughProxy(port) {
   const armedOnThisPort = STATE.proxyArmed && armed?.proxyType === "manual" &&
     (!port || Number(armed.socksPort) === Number(port));
 
-  const oneFetch = async (url) => {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), DPI_PROBE_TIMEOUT_MS);
+  const oneFetch = async (url, ctl) => {
+    const ctrl = ctl || new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), DPI_PROBE_TIMEOUT_MS);
     try {
-      const res = await fetch(url, { signal: ctl.signal, cache: "no-store" });
+      const res = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
       // Любой HTTP-статус означает, что соединение через прокси состоялось.
       // Даже 404/503 лучше, чем NetworkError: прокси живой.
       return { ok: true, status: res.status, url };
@@ -2190,12 +2281,34 @@ async function probeThroughProxy(port) {
     // FIX(5.5.5) RC-2. Целей несколько. Одна недоступная/заблокированная URL
     // (detectportal.firefox.com регулярно не отвечает из-под отдельных нод)
     // больше не решает судьбу туннеля: пробуем следующую.
-    let last = null;
-    for (const url of PROBE_TARGETS) {
-      last = await oneFetch(url);
-      if (last.ok) return { ok: true, status: last.status, url: last.url, verifiedVia: true };
-    }
-    return { ok: false, error: last?.error || "ни одна контрольная цель не ответила", verifiedVia: true };
+    // FIX(5.5.15 R2, worker C): цели гоняем ПАРАЛЛЕЛЬНО, первая успешная
+    // выигрывает, проигравших абортим. Последовательно это было 3 × 6 c =
+    // 18 c на каждый вызов при чёрной дыре (мёртвый SOCKS молчит до аборта),
+    // а probeThroughProxy вызывается на КАЖДОМ вердикте о смерти ноды
+    // (soft-dead, verify-бюджет, confirmTunnelDead/confirmNodeUnusable) —
+    // то есть 18 c множились на число проверок. Параллельно худший случай —
+    // один таймаут 6 c, а живой туннель отвечает первой целью как раньше.
+    const ctrls = [];
+    let firstError = null;
+    let failed = 0;
+    const outcome = await new Promise((resolve) => {
+      for (const url of PROBE_TARGETS) {
+        const ctl = new AbortController();
+        ctrls.push(ctl);
+        oneFetch(url, ctl).then((r) => {
+          if (r.ok) {
+            for (const c of ctrls) if (c !== ctl) { try { c.abort(); } catch { /* ignore */ } }
+            resolve({ ok: true, status: r.status, url: r.url, verifiedVia: true });
+          } else {
+            if (firstError == null) firstError = r.error;
+            if (++failed === PROBE_TARGETS.length) {
+              resolve({ ok: false, error: firstError || "ни одна контрольная цель не ответила", verifiedVia: true });
+            }
+          }
+        });
+      }
+    });
+    return outcome;
   } catch (e) {
     return { ok: false, error: "probe setup: " + String(e?.message || e), verifiedVia: false };
   } finally {
@@ -3006,7 +3119,16 @@ async function recoverFromDeadTunnel(reason) {
     }
     STATE.autoRecoverAttempts = (STATE.autoRecoverAttempts || 0) + 1;
     const servers = await getServers();
-    const next = pickBestAlive(servers, deadId);
+    // FIX(5.5.15 R2, worker C): немедленное переключение — только на ноды,
+    // которые ещё не умирали дважды за окно (DEATHS_BEFORE_ROTATE). Раньше
+    // pickBestAlive не смотрел на обрывы вовсе: после обхода всех мёртвых
+    // нод лестница тут же брала первую же из них снова (у неё по-прежнему
+    // лучший ping и рейтинг выше порога), и список крутился по кругу вместо
+    // того, чтобы идти вперёд. Если свежих не осталось — прежнее поведение
+    // (лучшая из всех): тупик запрещён, дальше решает медленный путь
+    // scheduleRecovery с его лестницей.
+    const fresh = (servers || []).filter((s) => deathsInWindow(s.id) < DEATHS_BEFORE_ROTATE);
+    const next = pickBestAlive(fresh.length ? fresh : servers, deadId);
     if (!next) {
       broadcastUI({
         type: "error",
@@ -3228,6 +3350,7 @@ async function startTunnel(server) {
   STATE.lastRestartAt = Date.now();
   journal("start", `${server?.id || "?"} ${composed.config.protocol} ${server?.host || ""}:${server?.port || ""}`);
   STATE.status = "connecting";
+  STATE.portConfirmed = false;   // 5.5.15: ждём новый ack.listen
   STATE.bytesSent = 0;
   STATE.bytesReceived = 0;
   STATE.lastSpeedSample = 0;
@@ -3295,6 +3418,7 @@ async function stopTunnel(byUser = true) {
   if (STATE.tunnelKind !== "dpi") sendToNative({ command: "stop" });
   endSession(false);            // штатное закрытие → успешный замер с реальной скоростью
   STATE.status = "disconnected";
+  STATE.portConfirmed = false;   // 5.5.15
   STATE.tunnelVerified = false;
   STATE.tunnelKind = "native";
   STATE.currentSpeed = 0;
